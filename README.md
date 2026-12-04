@@ -14,86 +14,142 @@ forwards messages between them without inspecting or persisting their content.
 
 ## How it works
 
-A session connects exactly two peers and follows a simple lifecycle:
+A session connects exactly two peers and follows this lifecycle:
 
-1. A client calls the REST endpoint `POST /session/create` to obtain a unique
-   `sessionId`.
+1. A client calls `POST /session/create` to get a unique `sessionId`. It may
+   pass a custom reconnection timeout (`timeoutSeconds`).
 2. The **initiator** opens a WebSocket connection and emits `init` with the
-   `sessionId`. The relay marks the session as initialized.
+   `sessionId`. The relay answers `initialized` with a secret `resumeToken`.
 3. The **joiner** opens a WebSocket connection and emits `join` with the same
-   `sessionId`. Once both peers are connected, the relay emits `session-ready`
-   to both.
-4. Either peer can now emit `message` events; the relay forwards each message to
-   the other peer.
-5. When either peer disconnects, the relay notifies the remaining peer with
-   `peer-disconnected`, disconnects it, and deletes the session.
+   `sessionId`. The relay answers `joined` with its own `resumeToken` and emits
+   `session-ready` to both peers.
+4. Either peer emits `message` events. The relay numbers each message with a
+   per-recipient sequence number (`seq`) and keeps it **until the recipient
+   acknowledges it** with `ack`. Messages sent while the recipient is absent
+   (including before the joiner arrives) are queued and delivered in order as
+   soon as it is back.
+5. If a peer disconnects, the session is **kept**: the other peer receives
+   `peer-disconnected`, and the absent peer has a grace period (5 minutes by
+   default) to come back with `resume`. It then receives every unacknowledged
+   message, in order, and the other peer receives `peer-reconnected`. If the
+   grace period runs out, the session is closed and the remaining peer
+   receives `session-closed` with `reason: "timeout"`.
+6. A peer ends the session explicitly by emitting `close`. Both peers receive
+   `session-closed`, both connections are closed, and the session is deleted.
+   If the other peer is absent at that moment (disconnected, or joiner not yet
+   arrived), the session is kept in a **closed** state instead. No new message
+   is accepted. When that peer comes back (`resume`, or `join` for a joiner
+   that never joined), it receives its pending messages in order, then
+   `session-closed` with `reason: "peer-closed"`, and the session is deleted
+   for good. The closed session is kept until the peer's grace period ends (a
+   full timeout if the joiner never arrived), then silently deleted.
 
-Sessions are held in memory only. They are created on demand and destroyed as
-soon as a peer leaves — nothing is written to disk or to a database.
+A session created but never initialized also expires after its timeout.
+
+### Delivery guarantees
+
+Delivery is **at-least-once and ordered** per direction. A message can be
+delivered twice, for example when the connection drops before the `ack`
+reaches the relay. Clients must therefore:
+
+- keep the highest `seq` they have processed, and ignore any message whose
+  `seq` is lower or equal;
+- acknowledge processed messages with `ack { seq }` (cumulative). The relay
+  drops everything up to `seq` from its queue;
+- pass that highest `seq` as `lastSeq` when emitting `resume`.
+
+Sequence numbers are counted separately in each direction and start at 1.
 
 ```
   Initiator                Relay                  Joiner
-     │                       │                       │
      │  POST /session/create │                       │
      │──────────────────────▶│                       │
-     │   { sessionId }       │                       │
+     │ { sessionId, timeout }│                       │
      │◀──────────────────────│                       │
-     │                       │                       │
      │  emit "init"          │                       │
      │──────────────────────▶│                       │
-     │  "initialized"        │                       │
-     │◀──────────────────────│                       │
-     │                       │       emit "join"     │
+     │  "initialized" (token)│                       │
+     │◀──────────────────────│       emit "join"     │
      │                       │◀──────────────────────│
-     │                       │       "joined"        │
+     │                       │  "joined" (token)     │
+     │  "session-ready"      │──────────────────────▶│
+     │◀──────────────────────│      "session-ready"  │
      │                       │──────────────────────▶│
-     │  "session-ready"      │      "session-ready"  │
-     │◀──────────────────────│──────────────────────▶│
-     │                       │                       │
-     │  emit "message"       │                       │
-     │──────────────────────▶│       "message"       │
+     │  emit "message" ─ack─▶│  "message" {seq:1}    │
+     │──────────────────────▶│──────────────────────▶│
+     │                       │  emit "ack" {seq:1}   │
+     │                       │◀──────────────────────│
+     │                       │        ✕ disconnect   │
+     │  "peer-disconnected"  │                       │
+     │◀──────────────────────│                       │
+     │  emit "message"       │  (queued, seq:2)      │
+     │──────────────────────▶│                       │
+     │                       │  emit "resume"        │
+     │                       │◀──────────────────────│
+     │  "peer-reconnected"   │  "resumed",           │
+     │◀──────────────────────│  "message" {seq:2}    │
      │                       │──────────────────────▶│
-     │                       │                       │
+     │  emit "close"         │                       │
+     │──────────────────────▶│  "session-closed"     │
+     │  "session-closed"     │──────────────────────▶│
+     │◀──────────────────────│                       │
 ```
 
 ## API reference
 
 ### REST
 
-| Method | Path              | Description                                     |
-| ------ | ----------------- | ----------------------------------------------- |
-| `GET`  | `/`               | Health check. Returns `Hello World!`.           |
-| `POST` | `/session/create` | Creates a new session. Returns `{ sessionId }`. |
+| Method | Path              | Body (optional)               | Description                                                                                                                                                              |
+| ------ | ----------------- | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `GET`  | `/`               | —                             | Health check. Returns `Hello World!`.                                                                                                                                    |
+| `POST` | `/session/create` | `{ timeoutSeconds?: number }` | Creates a session. Returns `{ sessionId, timeoutSeconds }`. `timeoutSeconds` must be a positive integer; it is capped at `SESSION_MAX_TIMEOUT_SECONDS` (400 if invalid). |
 
 ### WebSocket (Socket.IO)
 
-The Socket.IO server is exposed on the same port as the HTTP server.
+The Socket.IO server is exposed on the same port as the HTTP server. Events
+marked "ack" answer through the Socket.IO acknowledgement callback (for example
+`socket.emitWithAck(...)`) with `{ ok: true, ... }` or
+`{ ok: false, error, message }`.
 
 **Events emitted by the client:**
 
-| Event     | Payload                 | Description                                     |
-| --------- | ----------------------- | ----------------------------------------------- |
-| `init`    | `{ sessionId: string }` | Register as the session initiator.              |
-| `join`    | `{ sessionId: string }` | Register as the session joiner.                 |
-| `message` | any                     | Forward an arbitrary payload to the other peer. |
+| Event     | Payload                                                       | Ack           | Description                                                                                         |
+| --------- | ------------------------------------------------------------- | ------------- | --------------------------------------------------------------------------------------------------- |
+| `init`    | `{ sessionId: string }`                                       | —             | Register as the session initiator.                                                                  |
+| `join`    | `{ sessionId: string }`                                       | —             | Register as the session joiner.                                                                     |
+| `resume`  | `{ sessionId: string, resumeToken: string, lastSeq: number }` | —             | Reconnect as a participant after a disconnection. Messages up to `lastSeq` are considered received. |
+| `message` | any                                                           | `{ ok, seq }` | Send a payload to the other peer. `ok: true` means the relay queued it.                             |
+| `ack`     | `{ seq: number }`                                             | `{ ok }`      | Acknowledge every received message up to `seq`.                                                     |
+| `close`   | `{ reason?: string }` (≤ 256 chars)                           | `{ ok }`      | Close the session for both peers. If the other peer is absent, it is told when it comes back.       |
 
 **Events emitted by the server:**
 
-| Event               | Payload                 | Description                                          |
-| ------------------- | ----------------------- | ---------------------------------------------------- |
-| `initialized`       | `{ sessionId: string }` | The initiator was registered.                        |
-| `joined`            | `{ sessionId: string }` | The joiner was registered.                           |
-| `session-ready`     | —                       | Both peers are connected; messaging may begin.       |
-| `message`           | any                     | A payload forwarded from the other peer.             |
-| `peer-disconnected` | —                       | The other peer left; this connection will be closed. |
-| `error`             | `{ message: string }`   | The request was rejected (see reasons below).        |
+| Event               | Payload                                                               | Description                                                                                                                                                                                                                                                     |
+| ------------------- | --------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `initialized`       | `{ sessionId, resumeToken }`                                          | The initiator was registered. Keep `resumeToken` secret: it is required to resume.                                                                                                                                                                              |
+| `joined`            | `{ sessionId, resumeToken }`                                          | The joiner was registered.                                                                                                                                                                                                                                      |
+| `session-ready`     | —                                                                     | Both peers have registered.                                                                                                                                                                                                                                     |
+| `resumed`           | `{ sessionId, role, peerJoined, peerConnected }`                      | The participant was re-attached. Unacknowledged messages follow.                                                                                                                                                                                                |
+| `message`           | `{ seq: number, payload: any }`                                       | A payload from the other peer. Acknowledge it with `ack`.                                                                                                                                                                                                       |
+| `peer-disconnected` | —                                                                     | The other peer lost its connection. The session stays open during its grace period.                                                                                                                                                                             |
+| `peer-reconnected`  | —                                                                     | The other peer came back.                                                                                                                                                                                                                                       |
+| `session-closed`    | `{ reason: "closed" \| "peer-closed" \| "timeout", detail?: string }` | The session is over and the connection will be closed. `detail` is the reason passed to `close`. May come right after `resume`/`join` (preceded by pending messages) if the session was closed while you were away; in that case no `resumed`/`joined` is sent. |
+| `error`             | `{ code: string, message: string }`                                   | A request was rejected (see codes below).                                                                                                                                                                                                                       |
 
-**Error conditions** (the connection is closed after an `error` is emitted):
+**Error codes:**
 
-- `Session not found` — the `sessionId` is unknown.
-- `Session already initialized` — an initiator already claimed the session.
-- `Session not yet initialized` — a joiner connected before the initiator.
-- `Session already has a joiner` — the session is full.
+| Code                  | Connection closed           | Meaning                                                               |
+| --------------------- | --------------------------- | --------------------------------------------------------------------- |
+| `session-not-found`   | yes                         | The `sessionId` is unknown, closed or expired.                        |
+| `already-initialized` | yes                         | An initiator already claimed the session.                             |
+| `not-initialized`     | yes                         | A joiner connected before the initiator.                              |
+| `already-joined`      | yes                         | The session already has a joiner.                                     |
+| `already-registered`  | yes                         | This connection is already attached to a session.                     |
+| `invalid-token`       | yes                         | `resume` was called with a wrong `resumeToken`.                       |
+| `invalid-payload`     | `init`/`join`/`resume` only | The event payload is malformed.                                       |
+| `not-registered`      | no                          | `message`/`ack`/`close` was sent before `init`/`join`/`resume`.       |
+| `queue-full`          | no                          | The recipient has too many unacknowledged messages; retry after acks. |
+| `replaced`            | yes                         | A newer connection resumed this participant (stale connection).       |
 
 ## Requirements
 
@@ -177,10 +233,16 @@ image.
 
 ### Configuration
 
-| Variable   | Default | Description                       |
-| ---------- | ------- | --------------------------------- |
-| `PORT`     | `3000`  | Port the server listens on.       |
-| `NODE_ENV` | —       | Set to `production` in the image. |
+| Variable                       | Default   | Description                                                                                |
+| ------------------------------ | --------- | ------------------------------------------------------------------------------------------ |
+| `PORT`                         | `3000`    | Port the server listens on.                                                                |
+| `NODE_ENV`                     | —         | Set to `production` in the image.                                                          |
+| `SESSION_TIMEOUT_SECONDS`      | `300`     | Default grace period for a disconnected participant (and for a never-initialized session). |
+| `SESSION_MAX_TIMEOUT_SECONDS`  | `3600`    | Upper bound for the `timeoutSeconds` requested at session creation.                        |
+| `SESSION_MAX_PENDING_MESSAGES` | `1000`    | Max unacknowledged messages queued per recipient.                                          |
+| `SESSION_MAX_PENDING_BYTES`    | `5242880` | Max total size (bytes) of unacknowledged messages queued per recipient.                    |
+
+Invalid values make the server fail at startup.
 
 To change the port at runtime:
 
@@ -214,6 +276,10 @@ pnpm run test:cov
 pnpm run test:e2e
 ```
 
+`test/session.e2e-spec.ts` starts the compiled server (`dist/main.js`) in a
+child process and drives it with `socket.io-client`, so run `pnpm run build`
+first.
+
 ## Project structure
 
 ```
@@ -225,22 +291,33 @@ src/
 └── session/
     ├── session.module.ts
     ├── session.controller.ts   # POST /session/create
-    ├── session.service.ts      # In-memory session store
-    └── session.gateway.ts      # Socket.IO gateway (init/join/message)
+    ├── session.config.ts       # Environment configuration
+    ├── session.service.ts      # In-memory sessions, message queues and timers
+    └── session.gateway.ts      # Socket.IO gateway (init/join/resume/message/ack/close)
 ```
 
 ## Notes & limitations
 
-- **In-memory state.** Sessions live only in the process memory of a single
-  instance. The relay is therefore not horizontally scalable as-is; running
+- **In-memory state.** Sessions and queued messages live only in the process
+  memory of a single instance: a restart loses them, and peers then get
+  `session-not-found` on `resume`. The relay is therefore not horizontally scalable as-is; running
   multiple replicas requires a shared session store or sticky routing so that
   both peers of a session land on the same instance.
 - **CORS is fully open.** Both the HTTP layer (`src/main.ts`) and the Socket.IO
   gateway accept any origin (`*`). Restrict this before exposing the relay
   publicly.
 - **Opaque relaying.** The server forwards `message` payloads verbatim and does
-  not read or store their content; end-to-end confidentiality is the
-  responsibility of the peers.
+  not read their content. It holds them in memory only until the recipient
+  acknowledges them. End-to-end confidentiality is the responsibility of the
+  peers.
+- **Disconnection detection.** The relay notices a lost connection only after
+  the Socket.IO heartbeat times out (about 45 s with the defaults), unless the
+  client closes it cleanly. The ack mechanism makes sure that no message is
+  lost in the meantime.
+- **Last delivery after a closure is not acknowledged.** When a peer returns
+  to a session closed in its absence, its pending messages and the
+  `session-closed` notice are sent once and the session is deleted
+  immediately. If the connection drops during that delivery, they are lost.
 
 ## License
 
